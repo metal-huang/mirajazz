@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     error::MirajazzError,
-    images::convert_image_with_format,
+    images::convert_image_with_format_capped,
     state::{DeviceState, DeviceStateReader},
     types::{DeviceInput, DeviceLifecycleEvent, ImageFormat},
 };
@@ -215,6 +215,8 @@ pub struct Device {
     image_cache: Mutex<HashMap<u8, ButtonImageState>>,
     /// Device needs to be initialized
     initialized: AtomicBool,
+    /// Optional maximum encoded JPEG byte length (quality steps down if exceeded)
+    max_image_bytes: Option<usize>,
     /// Last used brightness value
     brightness: Arc<Mutex<u8>>,
 }
@@ -289,6 +291,7 @@ impl Device {
             packet_size: if protocol_version >= 2 { 1024 } else { 512 },
             image_cache: Mutex::new(HashMap::new()),
             initialized: false.into(),
+            max_image_bytes: None,
             brightness: Arc::new(Mutex::new(100)),
         })
     }
@@ -304,6 +307,11 @@ impl Device {
         };
 
         Device::read_firmware_version_from_raw_device(&device).await
+    }
+
+    pub fn with_max_image_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_image_bytes = Some(max_bytes);
+        self
     }
 
     pub fn with_supports_both_keypress_states(mut self, supports: bool) -> Self {
@@ -580,7 +588,8 @@ impl Device {
     ) -> Result<(), MirajazzError> {
         self.initialize().await?;
 
-        let image_data = convert_image_with_format(image_format, image).await?;
+        let image_data =
+            convert_image_with_format_capped(image_format, image, self.max_image_bytes).await?;
 
         self.write_image(key, &image_data).await?;
 
