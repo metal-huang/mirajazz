@@ -47,7 +47,8 @@ impl DeviceStateReader {
     pub async fn raw_read_data(&self, length: usize) -> Result<Vec<u8>, MirajazzError> {
         let mut buf = vec![0u8; length];
 
-        let _size = self.reader.lock().await.read_input_report(&mut buf).await?;
+        let size = self.reader.lock().await.read_input_report(&mut buf).await?;
+        buf.truncate(size);
 
         Ok(buf)
     }
@@ -77,6 +78,8 @@ impl DeviceStateReader {
             return Ok(None);
         }
 
+        buf.truncate(size);
+
         Ok(Some(buf))
     }
 
@@ -86,22 +89,29 @@ impl DeviceStateReader {
         timeout: Option<Duration>,
         process_input: fn(u8, u8) -> Result<DeviceInput, MirajazzError>,
     ) -> Result<DeviceInput, MirajazzError> {
-        let data = if timeout.is_some() {
-            self.raw_read_data_with_timeout(512, timeout.unwrap())
-                .await?
+        let data = if let Some(timeout) = timeout {
+            self.raw_read_data_with_timeout(512, timeout).await?
         } else {
             Some(self.raw_read_data(512).await?)
         };
 
-        if data.is_none() {
+        let Some(data) = data else {
+            return Ok(DeviceInput::NoData);
+        };
+
+        if data.len() < 11 {
             return Ok(DeviceInput::NoData);
         }
-
-        let data = data.unwrap();
 
         // Skip this check if protocol version is 0, because devices with very old firmware
         // do not prefix packets with ACK (65 67 75)
         if !data.starts_with(&[65, 67, 75]) && self.protocol_version > 0 {
+            return Ok(DeviceInput::NoData);
+        }
+
+        // Command completion replies (e.g. "ACK\0\0OK\0\0\0\0") carry key=0 and must not be
+        // misinterpreted as key release events while a button is held.
+        if self.protocol_version > 0 && data[9] == 0 && data[5] == b'O' && data[6] == b'K' {
             return Ok(DeviceInput::NoData);
         }
 
@@ -111,7 +121,7 @@ impl DeviceStateReader {
             0x1u8
         };
 
-        Ok(process_input(data[9], state)?)
+        process_input(data[9], state)
     }
 
     /// Reads states and returns updates
