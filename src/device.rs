@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     error::MirajazzError,
-    images::convert_image_with_format,
+    images::convert_image_with_format_capped,
     state::{DeviceState, DeviceStateReader},
     types::{DeviceInput, DeviceLifecycleEvent, ImageFormat},
 };
@@ -215,6 +215,14 @@ pub struct Device {
     image_cache: Mutex<HashMap<u8, ButtonImageState>>,
     /// Device needs to be initialized
     initialized: AtomicBool,
+    /// Clear command pending STP commit on next flush
+    pending_clear: AtomicBool,
+    /// Send STP after each uploaded image instead of once per flush batch
+    stp_per_image: bool,
+    /// Optional settle delay in milliseconds after sending STP (for MCUs that decode synchronously)
+    post_stp_delay_ms: u64,
+    /// Optional maximum encoded JPEG byte length (quality steps down if exceeded)
+    max_image_bytes: Option<usize>,
     /// Last used brightness value
     brightness: Arc<Mutex<u8>>,
 }
@@ -289,6 +297,10 @@ impl Device {
             packet_size: if protocol_version >= 2 { 1024 } else { 512 },
             image_cache: Mutex::new(HashMap::new()),
             initialized: false.into(),
+            pending_clear: false.into(),
+            stp_per_image: false,
+            post_stp_delay_ms: 0,
+            max_image_bytes: None,
             brightness: Arc::new(Mutex::new(100)),
         })
     }
@@ -304,6 +316,31 @@ impl Device {
         };
 
         Device::read_firmware_version_from_raw_device(&device).await
+    }
+
+    pub fn with_protocol_version(mut self, protocol_version: usize) -> Self {
+        self.protocol_version = protocol_version;
+        self
+    }
+
+    pub fn with_packet_size(mut self, packet_size: usize) -> Self {
+        self.packet_size = packet_size;
+        self
+    }
+
+    pub fn with_stp_per_image(mut self, stp_per_image: bool) -> Self {
+        self.stp_per_image = stp_per_image;
+        self
+    }
+
+    pub fn with_post_stp_delay_ms(mut self, delay_ms: u64) -> Self {
+        self.post_stp_delay_ms = delay_ms;
+        self
+    }
+
+    pub fn with_max_image_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_image_bytes = Some(max_bytes);
+        self
     }
 
     pub fn with_supports_both_keypress_states(mut self, supports: bool) -> Self {
@@ -462,9 +499,16 @@ impl Device {
         Ok(())
     }
 
-    /// Writes raw image data to the device, not to be used directly
-    async fn send_image(&self, key: u8, image_data: &[u8]) -> Result<(), MirajazzError> {
-        let mut buf = vec![
+    /// Writes raw image data to the device atomically under a single writer lock
+    async fn send_image_atomic(
+        &self,
+        key: u8,
+        image_data: &[u8],
+        commit_stp: bool,
+    ) -> Result<(), MirajazzError> {
+        let mut writer = self.writer.lock().await;
+
+        let mut hdr = vec![
             0x00,
             0x43,
             0x52,
@@ -480,10 +524,28 @@ impl Device {
             image_data.len() as u8,
             key + 1,
         ];
+        hdr.resize(1 + self.packet_size, 0);
+        writer.write_output_report(&hdr).await?;
 
-        self.write_extended_data(&mut buf).await?;
+        let image_report_length = self.packet_size + 1;
+        let payload_len = self.packet_size;
+        let mut pkt: Vec<u8> = Vec::with_capacity(image_report_length);
+        for chunk in image_data.chunks(payload_len) {
+            pkt.clear();
+            pkt.push(0x00);
+            pkt.extend_from_slice(chunk);
+            pkt.resize(image_report_length, 0);
+            writer.write_output_report(&pkt).await?;
+        }
 
-        self.write_image_data_reports(image_data).await?;
+        if commit_stp {
+            let mut stp = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
+            stp.resize(1 + self.packet_size, 0);
+            writer.write_output_report(&stp).await?;
+            if self.post_stp_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.post_stp_delay_ms)).await;
+            }
+        }
 
         Ok(())
     }
@@ -542,12 +604,32 @@ impl Device {
             if key == 0xff { 0xff } else { key + 1 },
         ];
 
-        self.write_extended_data(&mut buf).await?;
+        {
+            let mut writer = self.writer.lock().await;
+            buf.resize(1 + self.packet_size, 0);
+            writer.write_output_report(&buf).await?;
+
+            if self.stp_per_image && self.protocol_version >= 2 {
+                let mut stp = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
+                stp.resize(1 + self.packet_size, 0);
+                writer.write_output_report(&stp).await?;
+                if self.post_stp_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        self.post_stp_delay_ms.min(20),
+                    ))
+                    .await;
+                }
+            }
+        }
 
         if key == 0xff {
             images.clear();
         } else {
             images.remove(&key);
+        }
+
+        if self.protocol_version >= 2 && !self.stp_per_image {
+            self.pending_clear.store(true, Ordering::Release);
         }
 
         Ok(())
@@ -560,11 +642,12 @@ impl Device {
 
         self.clear_button_image(0xFF).await?;
 
-        if self.protocol_version >= 2 {
+        if self.protocol_version >= 2 && !self.stp_per_image {
             // Protocol v2/v3 requires STP to commit clearing the screen
             let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
 
             self.write_extended_data(&mut buf).await?;
+            self.pending_clear.store(false, Ordering::Release);
         }
 
         Ok(())
@@ -580,7 +663,8 @@ impl Device {
     ) -> Result<(), MirajazzError> {
         self.initialize().await?;
 
-        let image_data = convert_image_with_format(image_format, image).await?;
+        let image_data =
+            convert_image_with_format_capped(image_format, image, self.max_image_bytes).await?;
 
         self.write_image(key, &image_data).await?;
 
@@ -636,16 +720,24 @@ impl Device {
             .filter_map(|(key, state)| state.pending.take().map(|data| (*key, data)))
             .collect();
 
-        if pending_images.is_empty() {
+        let has_pending_clear = self.pending_clear.swap(false, Ordering::AcqRel);
+
+        if pending_images.is_empty() && !has_pending_clear {
             return Ok(());
         }
 
         for (key, image_data) in &pending_images {
-            self.send_image(*key, image_data).await?;
+            self.send_image_atomic(*key, image_data, self.stp_per_image)
+                .await?;
         }
 
-        let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
-        self.write_extended_data(&mut buf).await?;
+        if !self.stp_per_image || has_pending_clear {
+            let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
+            self.write_extended_data(&mut buf).await?;
+            if self.post_stp_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.post_stp_delay_ms)).await;
+            }
+        }
 
         for (key, image_data) in pending_images {
             if let Some(state) = images.get_mut(&key) {
@@ -675,37 +767,6 @@ impl Device {
             }),
             process_input,
         })
-    }
-
-    /// Splits image data into chunks and writes them separately, not to be used directly
-    async fn write_image_data_reports(&self, image_data: &[u8]) -> Result<(), MirajazzError> {
-        let image_report_length = self.packet_size + 1;
-        let image_report_header_length = 1;
-        let image_report_payload_length = image_report_length - image_report_header_length;
-
-        let mut page_number = 0;
-        let mut bytes_remaining = image_data.len();
-
-        let mut buf: Vec<u8> = Vec::with_capacity(image_report_length);
-        while bytes_remaining > 0 {
-            let this_length = bytes_remaining.min(image_report_payload_length);
-            let bytes_sent = page_number * image_report_payload_length;
-
-            // Header
-            buf.clear();
-            buf.push(0x00);
-            buf.extend(&image_data[bytes_sent..bytes_sent + this_length]);
-
-            // Adding padding
-            buf.resize(image_report_length, 0);
-
-            self.write_data(&buf).await?;
-
-            bytes_remaining -= this_length;
-            page_number += 1;
-        }
-
-        Ok(())
     }
 
     /// Writes data to device

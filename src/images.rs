@@ -10,7 +10,11 @@ use crate::cache::IMAGE_CONVERSION_CACHE;
 use crate::error::MirajazzError;
 use crate::types::{ImageFormat, ImageMirroring, ImageMode, ImageRotation};
 
-fn image_conversion_cache_key(image: &DynamicImage, image_format: &ImageFormat) -> u64 {
+fn image_conversion_cache_key(
+    image: &DynamicImage,
+    image_format: &ImageFormat,
+    max_bytes: Option<usize>,
+) -> u64 {
     let mut hasher = FxHasher::default();
     let (width, height) = image.dimensions();
 
@@ -20,6 +24,7 @@ fn image_conversion_cache_key(image: &DynamicImage, image_format: &ImageFormat) 
     height.hash(&mut hasher);
     image.color().hash(&mut hasher);
     image_format.hash(&mut hasher);
+    max_bytes.hash(&mut hasher);
     hasher.write(image.as_bytes());
 
     hasher.finish()
@@ -28,6 +33,7 @@ fn image_conversion_cache_key(image: &DynamicImage, image_format: &ImageFormat) 
 fn convert_image_with_format_impl(
     image_format: ImageFormat,
     image: DynamicImage,
+    max_bytes: Option<usize>,
 ) -> Result<Vec<u8>, ImageError> {
     // Ensuring size of the image
     let (ws, hs) = image_format.size;
@@ -63,8 +69,18 @@ fn convert_image_with_format_impl(
         }
         ImageMode::JPEG => {
             let mut buf = Vec::new();
-            let mut encoder = JpegEncoder::new_with_quality(&mut buf, 90);
-            encoder.encode(&image_data, ws as u32, hs as u32, ColorType::Rgb8.into())?;
+            let qualities: &[u8] = match max_bytes {
+                Some(_) => &[90, 80, 70, 60, 50, 40, 30],
+                None => &[90],
+            };
+            for &quality in qualities {
+                buf.clear();
+                let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
+                encoder.encode(&image_data, ws as u32, hs as u32, ColorType::Rgb8.into())?;
+                if max_bytes.is_none_or(|limit| buf.len() <= limit) {
+                    break;
+                }
+            }
             Ok(buf)
         }
     }
@@ -73,8 +89,9 @@ fn convert_image_with_format_impl(
 fn convert_image_with_format_cached(
     image_format: ImageFormat,
     image: DynamicImage,
+    max_bytes: Option<usize>,
 ) -> Result<Vec<u8>, ImageError> {
-    let key = image_conversion_cache_key(&image, &image_format);
+    let key = image_conversion_cache_key(&image, &image_format, max_bytes);
 
     if let Some(cached) = IMAGE_CONVERSION_CACHE
         .lock()
@@ -84,7 +101,7 @@ fn convert_image_with_format_cached(
         return Ok(cached);
     }
 
-    let converted = convert_image_with_format_impl(image_format, image)?;
+    let converted = convert_image_with_format_impl(image_format, image, max_bytes)?;
 
     IMAGE_CONVERSION_CACHE
         .lock()
@@ -102,7 +119,18 @@ pub async fn convert_image_with_format(
     image_format: ImageFormat,
     image: DynamicImage,
 ) -> Result<Vec<u8>, ImageError> {
-    tokio::task::block_in_place(move || convert_image_with_format_cached(image_format, image))
+    convert_image_with_format_capped(image_format, image, None).await
+}
+
+/// Converts image into image data with an optional maximum encoded byte length for JPEG
+pub async fn convert_image_with_format_capped(
+    image_format: ImageFormat,
+    image: DynamicImage,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, ImageError> {
+    tokio::task::block_in_place(move || {
+        convert_image_with_format_cached(image_format, image, max_bytes)
+    })
 }
 
 /// Rect to be used when trying to send image to lcd screen
