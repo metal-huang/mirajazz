@@ -215,6 +215,8 @@ pub struct Device {
     image_cache: Mutex<HashMap<u8, ButtonImageState>>,
     /// Device needs to be initialized
     initialized: AtomicBool,
+    /// Clear command pending STP commit on next flush
+    pending_clear: AtomicBool,
     /// Last used brightness value
     brightness: Arc<Mutex<u8>>,
 }
@@ -289,6 +291,7 @@ impl Device {
             packet_size: if protocol_version >= 2 { 1024 } else { 512 },
             image_cache: Mutex::new(HashMap::new()),
             initialized: false.into(),
+            pending_clear: false.into(),
             brightness: Arc::new(Mutex::new(100)),
         })
     }
@@ -462,9 +465,11 @@ impl Device {
         Ok(())
     }
 
-    /// Writes raw image data to the device, not to be used directly
-    async fn send_image(&self, key: u8, image_data: &[u8]) -> Result<(), MirajazzError> {
-        let mut buf = vec![
+    /// Writes raw image data to the device atomically under a single writer lock
+    async fn send_image_atomic(&self, key: u8, image_data: &[u8]) -> Result<(), MirajazzError> {
+        let mut writer = self.writer.lock().await;
+
+        let mut hdr = vec![
             0x00,
             0x43,
             0x52,
@@ -480,10 +485,19 @@ impl Device {
             image_data.len() as u8,
             key + 1,
         ];
+        hdr.resize(1 + self.packet_size, 0);
+        writer.write_output_report(&hdr).await?;
 
-        self.write_extended_data(&mut buf).await?;
-
-        self.write_image_data_reports(image_data).await?;
+        let image_report_length = self.packet_size + 1;
+        let payload_len = self.packet_size;
+        let mut pkt: Vec<u8> = Vec::with_capacity(image_report_length);
+        for chunk in image_data.chunks(payload_len) {
+            pkt.clear();
+            pkt.push(0x00);
+            pkt.extend_from_slice(chunk);
+            pkt.resize(image_report_length, 0);
+            writer.write_output_report(&pkt).await?;
+        }
 
         Ok(())
     }
@@ -550,6 +564,10 @@ impl Device {
             images.remove(&key);
         }
 
+        if self.protocol_version >= 2 {
+            self.pending_clear.store(true, Ordering::Release);
+        }
+
         Ok(())
     }
 
@@ -565,6 +583,7 @@ impl Device {
             let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
 
             self.write_extended_data(&mut buf).await?;
+            self.pending_clear.store(false, Ordering::Release);
         }
 
         Ok(())
@@ -636,12 +655,14 @@ impl Device {
             .filter_map(|(key, state)| state.pending.take().map(|data| (*key, data)))
             .collect();
 
-        if pending_images.is_empty() {
+        let has_pending_clear = self.pending_clear.swap(false, Ordering::AcqRel);
+
+        if pending_images.is_empty() && !has_pending_clear {
             return Ok(());
         }
 
         for (key, image_data) in &pending_images {
-            self.send_image(*key, image_data).await?;
+            self.send_image_atomic(*key, image_data).await?;
         }
 
         let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
@@ -675,37 +696,6 @@ impl Device {
             }),
             process_input,
         })
-    }
-
-    /// Splits image data into chunks and writes them separately, not to be used directly
-    async fn write_image_data_reports(&self, image_data: &[u8]) -> Result<(), MirajazzError> {
-        let image_report_length = self.packet_size + 1;
-        let image_report_header_length = 1;
-        let image_report_payload_length = image_report_length - image_report_header_length;
-
-        let mut page_number = 0;
-        let mut bytes_remaining = image_data.len();
-
-        let mut buf: Vec<u8> = Vec::with_capacity(image_report_length);
-        while bytes_remaining > 0 {
-            let this_length = bytes_remaining.min(image_report_payload_length);
-            let bytes_sent = page_number * image_report_payload_length;
-
-            // Header
-            buf.clear();
-            buf.push(0x00);
-            buf.extend(&image_data[bytes_sent..bytes_sent + this_length]);
-
-            // Adding padding
-            buf.resize(image_report_length, 0);
-
-            self.write_data(&buf).await?;
-
-            bytes_remaining -= this_length;
-            page_number += 1;
-        }
-
-        Ok(())
     }
 
     /// Writes data to device
