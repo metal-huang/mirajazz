@@ -70,7 +70,7 @@ fn convert_image_with_format_impl(
         ImageMode::JPEG => {
             let mut buf = Vec::new();
             let qualities: &[u8] = match max_bytes {
-                Some(_) => &[90, 80, 70, 60, 50, 40, 30],
+                Some(_) => &[90, 80, 70, 60, 50, 40, 30, 20, 10],
                 None => &[90],
             };
             for &quality in qualities {
@@ -122,7 +122,10 @@ pub async fn convert_image_with_format(
     convert_image_with_format_capped(image_format, image, None).await
 }
 
-/// Converts image into image data with an optional maximum encoded byte length for JPEG
+/// Converts image into image data with an optional best-effort maximum encoded byte length for JPEG.
+///
+/// When `max_bytes` is `Some(limit)`, JPEG quality steps down progressively until the encoded size
+/// is at or below `limit` (or reaches the lowest quality tier as best-effort).
 pub async fn convert_image_with_format_capped(
     image_format: ImageFormat,
     image: DynamicImage,
