@@ -662,11 +662,35 @@ impl Device {
         }
 
         for (key, image_data) in &pending_images {
-            self.send_image_atomic(*key, image_data).await?;
+            if let Err(err) = self.send_image_atomic(*key, image_data).await {
+                for (k, data) in pending_images {
+                    if let Some(state) = images.get_mut(&k) {
+                        if state.pending.is_none() {
+                            state.pending = Some(data);
+                        }
+                    }
+                }
+                if has_pending_clear {
+                    self.pending_clear.store(true, Ordering::Release);
+                }
+                return Err(err);
+            }
         }
 
         let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
-        self.write_extended_data(&mut buf).await?;
+        if let Err(err) = self.write_extended_data(&mut buf).await {
+            for (k, data) in pending_images {
+                if let Some(state) = images.get_mut(&k) {
+                    if state.pending.is_none() {
+                        state.pending = Some(data);
+                    }
+                }
+            }
+            if has_pending_clear {
+                self.pending_clear.store(true, Ordering::Release);
+            }
+            return Err(err);
+        }
 
         for (key, image_data) in pending_images {
             if let Some(state) = images.get_mut(&key) {
