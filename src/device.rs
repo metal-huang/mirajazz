@@ -215,6 +215,8 @@ pub struct Device {
     image_cache: Mutex<HashMap<u8, ButtonImageState>>,
     /// Device needs to be initialized
     initialized: AtomicBool,
+    /// Serializes device initialization / reset wake sequences
+    init_lock: Mutex<()>,
     /// Last used brightness value
     brightness: Arc<Mutex<u8>>,
 }
@@ -289,6 +291,7 @@ impl Device {
             packet_size: if protocol_version >= 2 { 1024 } else { 512 },
             image_cache: Mutex::new(HashMap::new()),
             initialized: false.into(),
+            init_lock: Mutex::new(()),
             brightness: Arc::new(Mutex::new(100)),
         })
     }
@@ -360,29 +363,47 @@ impl Device {
         self.supports_both_encoder_states
     }
 
-    /// Initializes the device
-    async fn initialize(&self) -> Result<(), MirajazzError> {
-        if self.initialized.load(Ordering::Acquire) {
-            return Ok(());
-        }
+    /// Sends the wake (`DIS`) and initial `LIG` sequence atomically under `writer`.
+    /// Caller must hold `self.init_lock`.
+    async fn send_init_sequence_locked(&self) -> Result<(), MirajazzError> {
+        let mut writer = self.writer.lock().await;
 
-        let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x44, 0x49, 0x53];
-        self.write_extended_data(&mut buf).await?;
+        let mut dis = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x44, 0x49, 0x53];
+        dis.resize(1 + self.packet_size, 0);
+        writer.write_output_report(&dis).await?;
 
-        let mut buf = vec![
+        let mut lig = vec![
             0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x4c, 0x49, 0x47, 0x00, 0x00, 0x00, 0x00,
         ];
-        self.write_extended_data(&mut buf).await?;
+        lig.resize(1 + self.packet_size, 0);
+        writer.write_output_report(&lig).await?;
 
         self.initialized.store(true, Ordering::Release);
 
         Ok(())
     }
 
+    /// Initializes the device
+    async fn initialize(&self) -> Result<(), MirajazzError> {
+        if self.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let _init_guard = self.init_lock.lock().await;
+        if self.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        self.send_init_sequence_locked().await
+    }
+
     /// Resets the device (re-sending wake/DIS, clearing screen, and restoring brightness)
     pub async fn reset(&self) -> Result<(), MirajazzError> {
-        self.initialized.store(false, Ordering::Release);
-        self.initialize().await?;
+        {
+            let _init_guard = self.init_lock.lock().await;
+            self.initialized.store(false, Ordering::Release);
+            self.send_init_sequence_locked().await?;
+        }
 
         let brightness_v = *self.brightness.lock().await;
 
@@ -628,9 +649,9 @@ impl Device {
 
     /// Flushes written images, updating displays
     pub async fn flush(&self) -> Result<(), MirajazzError> {
-        let mut images = self.image_cache.lock().await;
-
         self.initialize().await?;
+
+        let mut images = self.image_cache.lock().await;
 
         let pending_images: Vec<(u8, Vec<u8>)> = images
             .iter_mut()
