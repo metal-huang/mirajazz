@@ -727,14 +727,44 @@ impl Device {
             return Ok(());
         }
 
+        let mut sent_count = 0usize;
         for (key, image_data) in &pending_images {
-            self.send_image_atomic(*key, image_data, self.stp_per_image)
-                .await?;
+            if let Err(err) = self
+                .send_image_atomic(*key, image_data, self.stp_per_image)
+                .await
+            {
+                for (i, (k, data)) in pending_images.into_iter().enumerate() {
+                    if let Some(state) = images.get_mut(&k) {
+                        if i < sent_count && self.stp_per_image {
+                            state.displayed = Some(data);
+                        } else if state.pending.is_none() {
+                            state.pending = Some(data);
+                        }
+                    }
+                }
+                if has_pending_clear {
+                    self.pending_clear.store(true, Ordering::Release);
+                }
+                return Err(err);
+            }
+            sent_count += 1;
         }
 
         if !self.stp_per_image || has_pending_clear {
             let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
-            self.write_extended_data(&mut buf).await?;
+            if let Err(err) = self.write_extended_data(&mut buf).await {
+                for (k, data) in pending_images {
+                    if let Some(state) = images.get_mut(&k) {
+                        if state.pending.is_none() {
+                            state.pending = Some(data);
+                        }
+                    }
+                }
+                if has_pending_clear {
+                    self.pending_clear.store(true, Ordering::Release);
+                }
+                return Err(err);
+            }
             if self.post_stp_delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(self.post_stp_delay_ms)).await;
             }
