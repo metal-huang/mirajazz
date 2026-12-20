@@ -576,15 +576,27 @@ impl Device {
     pub async fn clear_all_button_images(&self) -> Result<(), MirajazzError> {
         self.initialize().await?;
 
-        self.clear_button_image(0xFF).await?;
+        let mut images = self.image_cache.lock().await;
+        let mut writer = self.writer.lock().await;
+
+        let mut cle = vec![
+            0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x43, 0x4c, 0x45, 0x00, 0x00, 0x00, 0xff,
+        ];
+        cle.resize(1 + self.packet_size, 0);
+        writer.write_output_report(&cle).await?;
+        images.clear();
 
         if self.protocol_version >= 2 {
             // Protocol v2/v3 requires STP to commit clearing the screen
-            let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
-
-            self.write_extended_data(&mut buf).await?;
-            self.pending_clear.store(false, Ordering::Release);
+            let mut stp = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
+            stp.resize(1 + self.packet_size, 0);
+            if let Err(err) = writer.write_output_report(&stp).await {
+                self.pending_clear.store(true, Ordering::Release);
+                return Err(err.into());
+            }
         }
+
+        self.pending_clear.store(false, Ordering::Release);
 
         Ok(())
     }
