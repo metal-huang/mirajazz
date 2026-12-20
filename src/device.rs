@@ -366,8 +366,6 @@ impl Device {
             return Ok(());
         }
 
-        self.initialized.store(true, Ordering::Release);
-
         let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x44, 0x49, 0x53];
         self.write_extended_data(&mut buf).await?;
 
@@ -376,14 +374,17 @@ impl Device {
         ];
         self.write_extended_data(&mut buf).await?;
 
+        self.initialized.store(true, Ordering::Release);
+
         Ok(())
     }
 
-    /// Resets the device
+    /// Resets the device (re-sending wake/DIS, clearing screen, and restoring brightness)
     pub async fn reset(&self) -> Result<(), MirajazzError> {
+        self.initialized.store(false, Ordering::Release);
         self.initialize().await?;
 
-        let brightness_v = self.brightness.lock().await.clone();
+        let brightness_v = *self.brightness.lock().await;
 
         self.clear_all_button_images().await?;
         self.set_brightness(brightness_v).await?;
