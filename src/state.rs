@@ -99,7 +99,12 @@ impl DeviceStateReader {
             return Ok(DeviceInput::NoData);
         };
 
-        if data.len() < 11 {
+        let min_len = if self.supports_both_keypress_states {
+            11
+        } else {
+            10
+        };
+        if data.len() < min_len {
             return Ok(DeviceInput::NoData);
         }
 
