@@ -215,6 +215,8 @@ pub struct Device {
     image_cache: Mutex<HashMap<u8, ButtonImageState>>,
     /// Device needs to be initialized
     initialized: AtomicBool,
+    /// Serializes device initialization / reset wake sequences
+    init_lock: Mutex<()>,
     /// Clear command pending STP commit on next flush
     pending_clear: AtomicBool,
     /// Send STP after each uploaded image instead of once per flush batch
@@ -297,6 +299,7 @@ impl Device {
             packet_size: if protocol_version >= 2 { 1024 } else { 512 },
             image_cache: Mutex::new(HashMap::new()),
             initialized: false.into(),
+            init_lock: Mutex::new(()),
             pending_clear: false.into(),
             stp_per_image: false,
             post_stp_delay_ms: 0,
@@ -318,26 +321,41 @@ impl Device {
         Device::read_firmware_version_from_raw_device(&device).await
     }
 
+    /// Overrides the protocol version without modifying `packet_size` or keypress state flags,
+    /// allowing hybrid devices (e.g. v3 commands over 512-byte packets without USB serial) to
+    /// configure each wire property independently.
     pub fn with_protocol_version(mut self, protocol_version: usize) -> Self {
+        assert!(
+            protocol_version <= 3,
+            "Maximum supported protocol version is 3"
+        );
         self.protocol_version = protocol_version;
         self
     }
 
+    /// Overrides the HID payload packet size (excluding the leading report ID byte).
     pub fn with_packet_size(mut self, packet_size: usize) -> Self {
+        assert!(
+            packet_size > 0 && packet_size < usize::MAX,
+            "packet_size must be between 1 and usize::MAX - 1"
+        );
         self.packet_size = packet_size;
         self
     }
 
+    /// Commits each image/clear with its own `STP` command when `protocol_version >= 2`.
     pub fn with_stp_per_image(mut self, stp_per_image: bool) -> Self {
         self.stp_per_image = stp_per_image;
         self
     }
 
+    /// Sleeps `delay_ms` milliseconds after sending `STP` while holding the writer lock.
     pub fn with_post_stp_delay_ms(mut self, delay_ms: u64) -> Self {
         self.post_stp_delay_ms = delay_ms;
         self
     }
 
+    /// Sets a best-effort maximum JPEG byte size; quality steps down progressively if exceeded.
     pub fn with_max_image_bytes(mut self, max_bytes: usize) -> Self {
         self.max_image_bytes = Some(max_bytes);
         self
@@ -397,29 +415,51 @@ impl Device {
         self.supports_both_encoder_states
     }
 
-    /// Initializes the device
-    async fn initialize(&self) -> Result<(), MirajazzError> {
-        if self.initialized.load(Ordering::Acquire) {
-            return Ok(());
-        }
+    fn uses_per_image_stp(&self) -> bool {
+        self.stp_per_image && self.protocol_version >= 2
+    }
 
-        let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x44, 0x49, 0x53];
-        self.write_extended_data(&mut buf).await?;
+    /// Sends the wake (`DIS`) and initial `LIG` sequence atomically under `writer`.
+    /// Caller must hold `self.init_lock`.
+    async fn send_init_sequence_locked(&self) -> Result<(), MirajazzError> {
+        let mut writer = self.writer.lock().await;
 
-        let mut buf = vec![
+        let mut dis = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x44, 0x49, 0x53];
+        dis.resize(1 + self.packet_size, 0);
+        writer.write_output_report(&dis).await?;
+
+        let mut lig = vec![
             0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x4c, 0x49, 0x47, 0x00, 0x00, 0x00, 0x00,
         ];
-        self.write_extended_data(&mut buf).await?;
+        lig.resize(1 + self.packet_size, 0);
+        writer.write_output_report(&lig).await?;
 
         self.initialized.store(true, Ordering::Release);
 
         Ok(())
     }
 
+    /// Initializes the device
+    async fn initialize(&self) -> Result<(), MirajazzError> {
+        if self.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let _init_guard = self.init_lock.lock().await;
+        if self.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        self.send_init_sequence_locked().await
+    }
+
     /// Resets the device (re-sending wake/DIS, clearing screen, and restoring brightness)
     pub async fn reset(&self) -> Result<(), MirajazzError> {
-        self.initialized.store(false, Ordering::Release);
-        self.initialize().await?;
+        {
+            let _init_guard = self.init_lock.lock().await;
+            self.initialized.store(false, Ordering::Release);
+            self.send_init_sequence_locked().await?;
+        }
 
         let brightness_v = *self.brightness.lock().await;
 
@@ -605,23 +645,9 @@ impl Device {
             if key == 0xff { 0xff } else { key + 1 },
         ];
 
-        {
-            let mut writer = self.writer.lock().await;
-            buf.resize(1 + self.packet_size, 0);
-            writer.write_output_report(&buf).await?;
-
-            if self.stp_per_image && self.protocol_version >= 2 {
-                let mut stp = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
-                stp.resize(1 + self.packet_size, 0);
-                writer.write_output_report(&stp).await?;
-                if self.post_stp_delay_ms > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        self.post_stp_delay_ms.min(20),
-                    ))
-                    .await;
-                }
-            }
-        }
+        let mut writer = self.writer.lock().await;
+        buf.resize(1 + self.packet_size, 0);
+        writer.write_output_report(&buf).await?;
 
         if key == 0xff {
             images.clear();
@@ -629,8 +655,23 @@ impl Device {
             images.remove(&key);
         }
 
-        if self.protocol_version >= 2 && !self.stp_per_image {
-            self.pending_clear.store(true, Ordering::Release);
+        if self.protocol_version >= 2 {
+            if self.uses_per_image_stp() {
+                let mut stp = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
+                stp.resize(1 + self.packet_size, 0);
+                if let Err(err) = writer.write_output_report(&stp).await {
+                    self.pending_clear.store(true, Ordering::Release);
+                    return Err(err.into());
+                }
+                if self.post_stp_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        self.post_stp_delay_ms.min(20),
+                    ))
+                    .await;
+                }
+            } else {
+                self.pending_clear.store(true, Ordering::Release);
+            }
         }
 
         Ok(())
@@ -641,15 +682,33 @@ impl Device {
     pub async fn clear_all_button_images(&self) -> Result<(), MirajazzError> {
         self.initialize().await?;
 
-        self.clear_button_image(0xFF).await?;
+        let mut images = self.image_cache.lock().await;
+        let mut writer = self.writer.lock().await;
 
-        if self.protocol_version >= 2 && !self.stp_per_image {
+        let mut cle = vec![
+            0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x43, 0x4c, 0x45, 0x00, 0x00, 0x00, 0xff,
+        ];
+        cle.resize(1 + self.packet_size, 0);
+        writer.write_output_report(&cle).await?;
+        images.clear();
+
+        if self.protocol_version >= 2 {
             // Protocol v2/v3 requires STP to commit clearing the screen
-            let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
-
-            self.write_extended_data(&mut buf).await?;
-            self.pending_clear.store(false, Ordering::Release);
+            let mut stp = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
+            stp.resize(1 + self.packet_size, 0);
+            if let Err(err) = writer.write_output_report(&stp).await {
+                self.pending_clear.store(true, Ordering::Release);
+                return Err(err.into());
+            }
+            if self.post_stp_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    self.post_stp_delay_ms.min(20),
+                ))
+                .await;
+            }
         }
+
+        self.pending_clear.store(false, Ordering::Release);
 
         Ok(())
     }
@@ -712,47 +771,83 @@ impl Device {
 
     /// Flushes written images, updating displays
     pub async fn flush(&self) -> Result<(), MirajazzError> {
-        let mut images = self.image_cache.lock().await;
-
         self.initialize().await?;
+
+        let mut images = self.image_cache.lock().await;
 
         let pending_images: Vec<(u8, Vec<u8>)> = images
             .iter_mut()
             .filter_map(|(key, state)| state.pending.take().map(|data| (*key, data)))
             .collect();
 
-        let has_pending_clear = self.pending_clear.swap(false, Ordering::AcqRel);
+        let mut has_pending_clear = self.pending_clear.swap(false, Ordering::AcqRel);
 
         if pending_images.is_empty() && !has_pending_clear {
             return Ok(());
         }
 
-        let mut sent_count = 0usize;
-        for (key, image_data) in &pending_images {
-            if let Err(err) = self
-                .send_image_atomic(*key, image_data, self.stp_per_image)
-                .await
-            {
-                for (i, (k, data)) in pending_images.into_iter().enumerate() {
-                    if let Some(state) = images.get_mut(&k) {
-                        if i < sent_count && self.stp_per_image {
-                            state.displayed = Some(data);
-                        } else if state.pending.is_none() {
-                            state.pending = Some(data);
+        if self.uses_per_image_stp() {
+            let mut pending_iter = pending_images.into_iter();
+            while let Some((key, image_data)) = pending_iter.next() {
+                if let Err(err) = self.send_image_atomic(key, &image_data, true).await {
+                    if let Some(state) = images.get_mut(&key) {
+                        if state.pending.is_none() {
+                            state.pending = Some(image_data);
                         }
                     }
+                    for (k, data) in pending_iter {
+                        if let Some(state) = images.get_mut(&k) {
+                            if state.pending.is_none() {
+                                state.pending = Some(data);
+                            }
+                        }
+                    }
+                    if has_pending_clear {
+                        self.pending_clear.store(true, Ordering::Release);
+                    }
+                    return Err(err);
                 }
-                if has_pending_clear {
-                    self.pending_clear.store(true, Ordering::Release);
+                if let Some(state) = images.get_mut(&key) {
+                    state.displayed = Some(image_data);
                 }
-                return Err(err);
+                // The per-image STP above already committed any prior uncommitted CLE.
+                has_pending_clear = false;
             }
-            sent_count += 1;
-        }
 
-        if !self.stp_per_image || has_pending_clear {
-            let mut buf = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
-            if let Err(err) = self.write_extended_data(&mut buf).await {
+            if has_pending_clear {
+                let mut writer = self.writer.lock().await;
+                let mut stp = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
+                stp.resize(1 + self.packet_size, 0);
+                if let Err(err) = writer.write_output_report(&stp).await {
+                    self.pending_clear.store(true, Ordering::Release);
+                    return Err(err.into());
+                }
+                if self.post_stp_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(self.post_stp_delay_ms))
+                        .await;
+                }
+            }
+        } else {
+            for (key, image_data) in &pending_images {
+                if let Err(err) = self.send_image_atomic(*key, image_data, false).await {
+                    for (k, data) in pending_images {
+                        if let Some(state) = images.get_mut(&k) {
+                            if state.pending.is_none() {
+                                state.pending = Some(data);
+                            }
+                        }
+                    }
+                    if has_pending_clear {
+                        self.pending_clear.store(true, Ordering::Release);
+                    }
+                    return Err(err);
+                }
+            }
+
+            let mut writer = self.writer.lock().await;
+            let mut stp = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
+            stp.resize(1 + self.packet_size, 0);
+            if let Err(err) = writer.write_output_report(&stp).await {
                 for (k, data) in pending_images {
                     if let Some(state) = images.get_mut(&k) {
                         if state.pending.is_none() {
@@ -763,16 +858,17 @@ impl Device {
                 if has_pending_clear {
                     self.pending_clear.store(true, Ordering::Release);
                 }
-                return Err(err);
+                return Err(err.into());
             }
             if self.post_stp_delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(self.post_stp_delay_ms)).await;
             }
-        }
+            drop(writer);
 
-        for (key, image_data) in pending_images {
-            if let Some(state) = images.get_mut(&key) {
-                state.displayed = Some(image_data);
+            for (key, image_data) in pending_images {
+                if let Some(state) = images.get_mut(&key) {
+                    state.displayed = Some(image_data);
+                }
             }
         }
 

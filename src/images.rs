@@ -113,8 +113,9 @@ fn convert_image_with_format_cached(
 
 /// Converts image into image data depending on provided image format
 ///
-/// Conversion results are cached by image contents, dimensions, color type and
-/// requested format, so converting the same image multiple times is cheap.
+/// Conversion results are cached by image contents, dimensions, color type,
+/// requested format and optional JPEG byte-size cap, so converting the same image
+/// multiple times is cheap.
 pub async fn convert_image_with_format(
     image_format: ImageFormat,
     image: DynamicImage,
@@ -125,7 +126,9 @@ pub async fn convert_image_with_format(
 /// Converts image into image data with an optional best-effort maximum encoded byte length for JPEG.
 ///
 /// When `max_bytes` is `Some(limit)`, JPEG quality steps down progressively until the encoded size
-/// is at or below `limit` (or reaches the lowest quality tier as best-effort).
+/// is at or below `limit` (or reaches the lowest quality tier as best-effort). The `max_bytes`
+/// limit is included in the conversion cache key alongside image contents, dimensions, color type
+/// and requested format.
 pub async fn convert_image_with_format_capped(
     image_format: ImageFormat,
     image: DynamicImage,
