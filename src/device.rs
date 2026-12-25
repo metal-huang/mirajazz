@@ -337,11 +337,13 @@ impl Device {
         self
     }
 
+    /// Commits each image/clear with its own `STP` command when `protocol_version >= 2`.
     pub fn with_stp_per_image(mut self, stp_per_image: bool) -> Self {
         self.stp_per_image = stp_per_image;
         self
     }
 
+    /// Sleeps `delay_ms` milliseconds after sending `STP` while holding the writer lock.
     pub fn with_post_stp_delay_ms(mut self, delay_ms: u64) -> Self {
         self.post_stp_delay_ms = delay_ms;
         self
@@ -399,6 +401,10 @@ impl Device {
 
     pub fn supports_both_encoder_states(&self) -> bool {
         self.supports_both_encoder_states
+    }
+
+    fn uses_per_image_stp(&self) -> bool {
+        self.stp_per_image && self.protocol_version >= 2
     }
 
     /// Initializes the device
@@ -619,7 +625,7 @@ impl Device {
         }
 
         if self.protocol_version >= 2 {
-            if self.stp_per_image {
+            if self.uses_per_image_stp() {
                 let mut stp = vec![0x00, 0x43, 0x52, 0x54, 0x00, 0x00, 0x53, 0x54, 0x50];
                 stp.resize(1 + self.packet_size, 0);
                 if let Err(err) = writer.write_output_report(&stp).await {
@@ -748,7 +754,7 @@ impl Device {
             return Ok(());
         }
 
-        if self.stp_per_image {
+        if self.uses_per_image_stp() {
             let mut pending_iter = pending_images.into_iter();
             while let Some((key, image_data)) = pending_iter.next() {
                 if let Err(err) = self.send_image_atomic(key, &image_data, true).await {
