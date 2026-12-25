@@ -114,9 +114,13 @@ impl DeviceStateReader {
             return Ok(DeviceInput::NoData);
         }
 
-        // Command completion replies (e.g. "ACK\0\0OK\0\0\0\0") carry key=0 and must not be
-        // misinterpreted as key release events while a button is held.
-        if self.protocol_version > 0 && data[9] == 0 && data[5] == b'O' && data[6] == b'K' {
+        // Exact command-completion ACK reply ("ACK\0\0OK\0\0\0\0") carries key=0 and state=0;
+        // ignore it so in-flight command replies never look like key events while holding a button.
+        const COMMAND_OK_ACK: [u8; 11] = [b'A', b'C', b'K', 0, 0, b'O', b'K', 0, 0, 0, 0];
+        if self.protocol_version > 0
+            && data.len() >= COMMAND_OK_ACK.len()
+            && data[..11] == COMMAND_OK_ACK
+        {
             return Ok(DeviceInput::NoData);
         }
 
